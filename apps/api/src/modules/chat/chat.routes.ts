@@ -1,12 +1,15 @@
 import type { FastifyPluginAsync } from "fastify";
 import { z } from "zod";
-import type { ChatStreamEvent } from "@localmind/shared";
+import type { ChatStreamEvent } from "@clbuddy/shared";
 import { AppError, UpstreamError } from "../../lib/errors.js";
 import { UuidParam, parse } from "../../lib/validation.js";
 
 const ChatBody = z.object({
   conversationId: z.uuid().optional(),
-  message: z.string().trim().min(1, "Message is required").max(8000),
+  message: z
+    .string()
+    .transform((s) => s.replace(/\u0000/g, "").trim()) // PostgreSQL text can't store NUL
+    .pipe(z.string().min(1, "Message is required").max(8000)),
 });
 
 const chatRateLimit = { rateLimit: { max: 30, timeWindow: "1 minute" } };
@@ -21,12 +24,19 @@ export const chatRoutes: FastifyPluginAsync = async (app) => {
     reply.raw.on("close", () => {
       if (!reply.raw.writableFinished) controller.abort();
     });
-    return app.services.orchestrator.run({
-      user: { id: req.currentUser.id, role: req.currentUser.role },
-      conversationId: body.conversationId,
-      message: body.message,
-      signal: controller.signal,
-    });
+    try {
+      return await app.services.orchestrator.run({
+        user: req.principal,
+        profile: { email: req.currentUser.email, teams: req.currentUser.groups.map((g) => g.name) },
+        conversationId: body.conversationId,
+        message: body.message,
+        signal: controller.signal,
+      });
+    } catch (err) {
+      // The client went away; nobody is listening for the response.
+      if (controller.signal.aborted) return reply.code(499).send();
+      throw err;
+    }
   });
 
   /**
@@ -57,7 +67,8 @@ export const chatRoutes: FastifyPluginAsync = async (app) => {
 
     try {
       await app.services.orchestrator.run({
-        user: { id: req.currentUser.id, role: req.currentUser.role },
+        user: req.principal,
+        profile: { email: req.currentUser.email, teams: req.currentUser.groups.map((g) => g.name) },
         conversationId: body.conversationId,
         message: body.message,
         signal: controller.signal,
@@ -78,7 +89,10 @@ export const chatRoutes: FastifyPluginAsync = async (app) => {
 
   app.get("/:id", async (req) => {
     const { id } = parse(UuidParam, req.params);
-    return app.services.chatRepository.getConversation(req.currentUser.id, id);
+    return app.services.chatRepository.getConversation(req.currentUser.id, id, (messageIds) =>
+      app.services.accessRequests.statusesForMessages(req.currentUser.id, messageIds),
+      (refs) => app.services.leave.requestsForActions(req.currentUser.id, refs),
+    );
   });
 
   app.delete("/:id", async (req, reply) => {
@@ -91,5 +105,8 @@ export const chatRoutes: FastifyPluginAsync = async (app) => {
 function clientMessage(err: unknown): string {
   if (err instanceof AppError) return err.message;
   if (err instanceof UpstreamError) return `The AI backend is unavailable (${err.message}).`;
+  if ((err as { code?: string }).code === "P2025" || (err as { code?: string }).code === "P2003") {
+    return "This conversation no longer exists.";
+  }
   return "Something went wrong while generating the answer.";
 }

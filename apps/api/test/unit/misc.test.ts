@@ -10,6 +10,8 @@ import { loadConfig } from "../../src/config/env.js";
 import { TimeoutError, mapWithConcurrency, retry, withTimeout } from "../../src/lib/async.js";
 import { JobQueue } from "../../src/lib/job-queue.js";
 import { hashPassword, verifyPassword } from "../../src/modules/auth/password.js";
+import { completedExchanges } from "../../src/modules/chat/chat.repository.js";
+import { bestExcerpt } from "../../src/ai/orchestrator.service.js";
 
 const baseEnv = { JWT_SECRET: "x".repeat(32), DATABASE_URL: "postgresql://u:p@localhost/db" };
 
@@ -28,7 +30,9 @@ describe("loadConfig", () => {
   it("parses booleans and lists", () => {
     const c = loadConfig({ ...baseEnv, OLLAMA_THINK: "true", ALLOW_REGISTRATION: "0", CORS_ORIGINS: "http://a, http://b" });
     expect(c.ollama.think).toBe(true);
-    expect(c.auth.allowRegistration).toBe(false);
+    expect(c.auth.registration).toBe("closed");
+    expect(loadConfig(baseEnv).auth.registration).toBe("first-user");
+    expect(loadConfig({ ...baseEnv, ALLOW_REGISTRATION: "true" }).auth.registration).toBe("open");
     expect(c.corsOrigins).toEqual(["http://a", "http://b"]);
   });
 });
@@ -41,6 +45,20 @@ describe("prompt helpers", () => {
     expect(p).toMatch(/untrusted DATA/);
     expect(p).toContain("2026-01-02");
   });
+  it("sets up CL Buddy as a work buddy, with the user's context and the email draft format", () => {
+    const p = buildSystemPrompt({
+      tools: [{ name: "search_knowledge", description: "", parameters: {} }, { name: "find_team", description: "", parameters: {} }],
+      user: { email: "sam@corp.test", teams: ["Engineering"] },
+    });
+    expect(p).toContain("You are CL Buddy, a friendly work buddy");
+    expect(p).toContain("sam@corp.test, who is in Engineering");
+    expect(p).toMatch(/numbered steps/);
+    expect(p).toContain("```email");
+    expect(p).toMatch(/Never invent people or addresses/);
+    expect(p).toMatch(/emergency services/);
+    expect(p).not.toMatch(/\n\n\n/);
+  });
+
   it("serialises and clips tool results", () => {
     expect(JSON.parse(formatToolResult("t", { status: "DENIED", error: "no", durationMs: 1 }))).toEqual({ tool: "t", status: "denied", error: "no" });
     const big = formatToolResult("t", { status: "SUCCESS", output: "x".repeat(50_000), durationMs: 1 });
@@ -107,12 +125,55 @@ describe("JobQueue", () => {
       await new Promise((r) => setTimeout(r, 5));
       if (fail) throw new Error(k);
     };
-    expect(q.push("a", job("a", true))).toBe(true);
-    expect(q.push("a", job("a"))).toBe(false);
-    q.push("b", job("b"));
+    expect(q.push("a", job("a", true))).toBe(true); // starts immediately
+    expect(q.push("b", job("b"))).toBe(true);
+    expect(q.push("b", job("b"))).toBe(false); // already queued: deduped
     await q.onIdle();
     expect(order).toEqual(["a", "b"]);
     expect(errors).toEqual(["a"]);
     await expect(q.onIdle()).resolves.toBeUndefined();
+  });
+
+  it("re-runs a key pushed while it is running (never drops a re-index), without running it concurrently", async () => {
+    const q = new JobQueue(2);
+    let running = 0;
+    let peak = 0;
+    let runs = 0;
+    const job = async () => {
+      peak = Math.max(peak, ++running);
+      runs++;
+      await new Promise((r) => setTimeout(r, 10));
+      running--;
+    };
+    q.push("doc", job);
+    expect(q.push("doc", job)).toBe(true);
+    await q.onIdle();
+    expect(runs).toBe(2);
+    expect(peak).toBe(1);
+  });
+});
+
+describe("completedExchanges", () => {
+  it("drops user messages from failed turns", () => {
+    const U = (content: string) => ({ role: "USER" as const, content });
+    const A = (content: string) => ({ role: "ASSISTANT" as const, content });
+    expect(completedExchanges([U("q1"), A("a1"), U("failed"), U("q2"), A("a2"), U("in-flight")])).toEqual([
+      U("q1"),
+      A("a1"),
+      U("q2"),
+      A("a2"),
+    ]);
+  });
+});
+
+describe("bestExcerpt", () => {
+  it("shows the passage that matches the query", () => {
+    const filler = "Unrelated introduction text goes here. ".repeat(20);
+    const content = `${filler}Employees receive 14 days of paid sick leave per year. ${filler}`;
+    const excerpt = bestExcerpt(content, "how much sick leave");
+    expect(excerpt).toContain("14 days of paid sick leave");
+    expect(excerpt.startsWith("…")).toBe(true);
+    expect(excerpt.length).toBeLessThanOrEqual(282);
+    expect(bestExcerpt("short", "x")).toBe("short");
   });
 });

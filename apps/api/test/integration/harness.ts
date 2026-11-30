@@ -3,27 +3,30 @@ import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { FastifyInstance } from "fastify";
-import type { AuthResponse, DocumentDto } from "@localmind/shared";
+import type { AuthResponse, DocumentDto } from "@clbuddy/shared";
 import { buildApp } from "../../src/app.js";
 import { loadConfig } from "../../src/config/env.js";
-import { startFakeOllama, type FakeOllama } from "../helpers/fake-ollama-server.js";
+import { startFakeOllama, type FakeOllama, type FakeOllamaOptions } from "../helpers/fake-ollama-server.js";
 import { TEST_DATABASE_URL, TEST_QDRANT_URL } from "./global-setup.js";
 
-export const infraReady = process.env.LOCALMIND_INTEGRATION_READY === "1";
+export const infraReady = process.env.CLBUDDY_INTEGRATION_READY === "1";
 
 export interface Harness {
   app: FastifyInstance;
   fake: FakeOllama;
   collection: string;
   register(email?: string, password?: string): Promise<AuthResponse>;
-  upload(token: string, filename: string, content: Buffer | string): Promise<{ status: number; body: any }>;
+  upload(token: string, filename: string, content: Buffer | string, fields?: Record<string, string>): Promise<{ status: number; body: any }>;
   waitForIndexing(): Promise<void>;
   close(): Promise<void>;
 }
 
-export async function createHarness(env: Record<string, string> = {}, { reset = true } = {}): Promise<Harness> {
-  const fake = await startFakeOllama();
-  const uploadDir = await mkdtemp(join(tmpdir(), "localmind-test-"));
+export async function createHarness(
+  env: Record<string, string> = {},
+  { reset = true, fake: fakeOptions = {} }: { reset?: boolean; fake?: FakeOllamaOptions } = {},
+): Promise<Harness> {
+  const fake = await startFakeOllama(fakeOptions);
+  const uploadDir = await mkdtemp(join(tmpdir(), "clbuddy-test-"));
   const collection = `test_${randomUUID().replace(/-/g, "")}`;
   const config = loadConfig({
     NODE_ENV: "test",
@@ -37,13 +40,15 @@ export async function createHarness(env: Record<string, string> = {}, { reset = 
     CHUNK_OVERLAP_TOKENS: "10",
     RETRIEVAL_SCORE_THRESHOLD: "0.15",
     RATE_LIMIT_ENABLED: "false",
+    ALLOW_REGISTRATION: "true",
     LOG_LEVEL: "silent",
-    ...env,
+    // "{FAKE}" in a value is replaced by the fake model server's URL (e.g. AI_BASE_URL: "{FAKE}/v1").
+    ...Object.fromEntries(Object.entries(env).map(([k, v]) => [k, v.replaceAll("{FAKE}", fake.url)])),
   });
   const app = await buildApp(config, { logger: false });
   await app.services.vectors.ensureCollection();
   if (reset) await app.services.prisma.$executeRawUnsafe(
-    'TRUNCATE "ToolExecution", "Message", "Conversation", "DocumentChunk", "Document", "User" CASCADE',
+    'TRUNCATE "CompanyHoliday", "LeaveEntry", "LeaveAllowance", "AuditEvent", "DocumentGroupAccess", "GroupMembership", "Group", "ToolExecution", "Message", "Conversation", "DocumentChunk", "Document", "User" CASCADE',
   );
 
   let n = 0;
@@ -56,10 +61,14 @@ export async function createHarness(env: Record<string, string> = {}, { reset = 
       if (res.statusCode !== 201) throw new Error(`register failed: ${res.statusCode} ${res.body}`);
       return res.json<AuthResponse>();
     },
-    async upload(token, filename, content) {
-      const boundary = `----localmind${randomUUID()}`;
+    async upload(token, filename, content, fields = {}) {
+      const boundary = `----clbuddy${randomUUID()}`;
       const bytes = typeof content === "string" ? Buffer.from(content) : content;
+      const fieldParts = Object.entries(fields).map(([k, v]) =>
+        Buffer.from(`--${boundary}\r\nContent-Disposition: form-data; name="${k}"\r\n\r\n${v}\r\n`),
+      );
       const payload = Buffer.concat([
+        ...fieldParts,
         Buffer.from(`--${boundary}\r\nContent-Disposition: form-data; name="file"; filename="${filename}"\r\nContent-Type: application/octet-stream\r\n\r\n`),
         bytes,
         Buffer.from(`\r\n--${boundary}--\r\n`),

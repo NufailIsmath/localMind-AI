@@ -6,8 +6,12 @@ import type {
   Source,
   ToolExecutionStatus,
   ToolExecutionSummary,
-} from "@localmind/shared";
+} from "@clbuddy/shared";
 import { notFound } from "../../lib/errors.js";
+import type { StoredNotice } from "../access/access-requests.service.js";
+import { toActionDto, toNoticeDto } from "../../ai/orchestrator.service.js";
+import type { StoredAction } from "../tools/tool.types.js";
+import type { ChatActionDto, ModerationNoticeDto } from "@clbuddy/shared";
 
 export interface HistoryMessage {
   role: "USER" | "ASSISTANT";
@@ -28,7 +32,14 @@ export interface ChatRepository {
   resolveConversation(userId: string, conversationId: string | undefined, title: string): Promise<{ id: string; created: boolean }>;
   loadHistory(conversationId: string, limit: number): Promise<HistoryMessage[]>;
   addUserMessage(conversationId: string, content: string): Promise<string>;
-  addAssistantMessage(conversationId: string, content: string, sources: Source[]): Promise<string>;
+  addAssistantMessage(
+    conversationId: string,
+    content: string,
+    sources: Source[],
+    restricted?: StoredNotice[],
+    actions?: (StoredAction & { id: string })[],
+    moderation?: ModerationNoticeDto | null,
+  ): Promise<string>;
   recordToolExecution(conversationId: string, record: ToolExecutionRecord): Promise<void>;
   linkToolExecutions(ids: string[], messageId: string): Promise<void>;
 }
@@ -55,7 +66,7 @@ export class PrismaChatRepository implements ChatRepository {
       take: limit,
       select: { role: true, content: true },
     });
-    return rows.reverse();
+    return completedExchanges(rows.reverse());
   }
 
   async addUserMessage(conversationId: string, content: string): Promise<string> {
@@ -66,10 +77,25 @@ export class PrismaChatRepository implements ChatRepository {
     return msg.id;
   }
 
-  async addAssistantMessage(conversationId: string, content: string, sources: Source[]): Promise<string> {
+  async addAssistantMessage(
+    conversationId: string,
+    content: string,
+    sources: Source[],
+    restricted: StoredNotice[] = [],
+    actions: (StoredAction & { id: string })[] = [],
+    moderation: ModerationNoticeDto | null = null,
+  ): Promise<string> {
     const [msg] = await this.prisma.$transaction([
       this.prisma.message.create({
-        data: { conversationId, role: "ASSISTANT", content, sources: sources as unknown as Prisma.InputJsonValue },
+        data: {
+          conversationId,
+          role: "ASSISTANT",
+          content,
+          sources: sources as unknown as Prisma.InputJsonValue,
+          ...(restricted.length ? { restricted: restricted as unknown as Prisma.InputJsonValue } : {}),
+          ...(actions.length ? { actions: actions as unknown as Prisma.InputJsonValue } : {}),
+          ...(moderation ? { moderation: moderation as unknown as Prisma.InputJsonValue } : {}),
+        },
         select: { id: true },
       }),
       this.prisma.conversation.update({ where: { id: conversationId }, data: { updatedAt: new Date() } }),
@@ -107,7 +133,12 @@ export class PrismaChatRepository implements ChatRepository {
     return rows.map(toSummary);
   }
 
-  async getConversation(userId: string, id: string): Promise<ConversationDto> {
+  async getConversation(
+    userId: string,
+    id: string,
+    requestStatuses: (messageIds: string[]) => Promise<Map<string, "PENDING" | "APPROVED" | "DENIED">> = async () => new Map(),
+    actionRequests: (refs: string[]) => Promise<Map<string, NonNullable<ChatActionDto["request"]>>> = async () => new Map(),
+  ): Promise<ConversationDto> {
     const conv = await this.prisma.conversation.findFirst({
       where: { id, userId },
       include: {
@@ -118,6 +149,9 @@ export class PrismaChatRepository implements ChatRepository {
       },
     });
     if (!conv) throw notFound("Conversation not found");
+    const statuses = await requestStatuses(conv.messages.filter((m) => m.restricted).map((m) => m.id));
+    const storedActions = (m: { actions: unknown }) => ((m.actions as unknown as (StoredAction & { id: string })[] | null) ?? []);
+    const requests = await actionRequests(conv.messages.flatMap((m) => storedActions(m).map((a) => `${m.id}:${a.id}`)));
     return {
       ...toSummary(conv),
       messages: conv.messages.map(
@@ -126,6 +160,11 @@ export class PrismaChatRepository implements ChatRepository {
           role: m.role,
           content: m.content,
           sources: (m.sources as unknown as Source[] | null) ?? [],
+          restricted: ((m.restricted as unknown as StoredNotice[] | null) ?? []).map((n) =>
+            toNoticeDto(n, statuses.get(`${m.id}:${n.id}`) ?? null),
+          ),
+          actions: storedActions(m).map((a) => toActionDto(a, requests.get(`${m.id}:${a.id}`) ?? null)),
+          moderation: (m.moderation as unknown as ModerationNoticeDto | null) ?? null,
           toolExecutions: m.toolExecutions.map(
             (t): ToolExecutionSummary => ({
               id: t.id,
@@ -146,6 +185,15 @@ export class PrismaChatRepository implements ChatRepository {
     const { count } = await this.prisma.conversation.deleteMany({ where: { id, userId } });
     if (count === 0) throw notFound("Conversation not found");
   }
+}
+
+/**
+ * Keeps only user messages that received an answer. A turn that failed
+ * (model error, client disconnect) leaves an unanswered user message behind;
+ * replaying it would confuse the model with back-to-back user turns.
+ */
+export function completedExchanges(messages: HistoryMessage[]): HistoryMessage[] {
+  return messages.filter((m, i) => m.role === "ASSISTANT" || messages[i + 1]?.role === "ASSISTANT");
 }
 
 function toSummary(c: { id: string; title: string; createdAt: Date; updatedAt: Date }): ConversationSummaryDto {

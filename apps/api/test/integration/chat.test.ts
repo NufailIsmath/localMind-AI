@@ -1,5 +1,5 @@
 import type { AddressInfo } from "node:net";
-import type { ChatResponse, ChatStreamEvent, ConversationDto, ConversationSummaryDto, ToolInfoDto } from "@localmind/shared";
+import type { ChatResponse, ChatStreamEvent, ConversationDto, ConversationSummaryDto, ToolInfoDto } from "@clbuddy/shared";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { auth, createHarness, infraReady, type Harness } from "./harness.js";
 
@@ -97,7 +97,7 @@ describe.runIf(infraReady)("chat API: orchestration, RAG and tool calling end-to
     const body = (await chat(bob, { message: "How many days of sick leave do employees receive?" })).json<ChatResponse>();
     expect(body.toolExecutions[0]).toMatchObject({ tool: "search_knowledge", status: "SUCCESS" });
     expect(body.sources).toEqual([]);
-    expect(body.answer).toBe("I couldn't find anything about that in your documents.");
+    expect(body.answer).toContain("couldn't find anything about that in your documents");
   });
 
   it("enforces tool permissions even if the model requests a forbidden tool", async () => {
@@ -193,15 +193,18 @@ describe.runIf(infraReady)("chat API: orchestration, RAG and tool calling end-to
   });
 
   it("reports health of every dependency", async () => {
-    const res = await h.app.inject({ method: "GET", url: "/api/health" });
+    const anon = await h.app.inject({ method: "GET", url: "/api/health" });
+    expect(anon.json()).toEqual({ status: "ok", checks: { database: { ok: true }, qdrant: { ok: true }, ollama: { ok: true } }, ai: { mode: "local" } });
+    const res = await h.app.inject({ method: "GET", url: "/api/health", headers: auth(alice) });
     expect(res.statusCode).toBe(200);
     expect(res.json()).toEqual({
       status: "ok",
       checks: {
         database: { ok: true },
         qdrant: { ok: true },
-        ollama: { ok: true, detail: "qwen3:8b, nomic-embed-text" },
+        ollama: { ok: true, detail: "qwen3:8b, nomic-embed-text, llama-guard3:1b" },
       },
+      ai: { mode: "local" },
     });
   });
 });
@@ -212,7 +215,10 @@ describe.runIf(infraReady)("health when Ollama is down", () => {
     try {
       const res = await h.app.inject({ method: "GET", url: "/api/health" });
       expect(res.statusCode).toBe(503);
-      expect(res.json().checks.ollama).toMatchObject({ ok: false, detail: expect.stringContaining("cannot reach Ollama") });
+      expect(res.json().checks.ollama).toEqual({ ok: false });
+      const { token } = await h.register();
+      const detailed = await h.app.inject({ method: "GET", url: "/api/health", headers: auth(token) });
+      expect(detailed.json().checks.ollama).toEqual({ ok: false, detail: "cannot reach Ollama" });
     } finally {
       await h.close();
     }
